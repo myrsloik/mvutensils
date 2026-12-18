@@ -21,6 +21,7 @@ struct DepanAnalyseData {
     VSNode *clip = nullptr;
     VSNode *vectors = nullptr;
     VSNode *mask = nullptr;
+    VSVideoFormat maskFormat = {};
     bool zoom = false;
     bool rot = false;
     float pixaspect = 0.0f;
@@ -51,6 +52,19 @@ struct DepanAnalyseData {
         vsapi->freeNode(mask);
     }
 };
+
+
+// Block weight from the mask pixel at (x, y), on the 8-bit scale (0..255) whatever the mask's format.
+static float MaskWeight(const uint8_t *maskp, ptrdiff_t pitch, int x, int y, const VSVideoFormat &format) noexcept {
+    const uint8_t *row = maskp + y * pitch;
+    if (format.sampleType == stFloat) {
+        float v = reinterpret_cast<const float *>(row)[x];
+        return v > 0.0f ? std::min(v, 1.0f) * 255.0f : 0.0f; // also maps NaN to 0
+    }
+    if (format.bytesPerSample == 1)
+        return row[x];
+    return reinterpret_cast<const uint16_t *>(row)[x] * 255.0f / ((1 << format.bitsPerSample) - 1);
+}
 
 
 static void TrasformUpdate(transform *tr, const float *blockDx, const float *blockDy, const int *blockX, const int *blockY, const float *blockWeight, int nBlkX, int nBlkY, float safety, bool ifZoom1, bool ifRot1, float *error1, float pixaspect) {
@@ -208,7 +222,7 @@ static const VSFrame *VS_CC depanAnalyseGetFrame(int n, int activationReason, vo
                         blockX[nb] = fbd.x + vectors.nBlkSizeX / 2;
                         blockY[nb] = fbd.y + vectors.nBlkSizeY / 2;
                         if (d->mask && blockX[nb] < d->vi->width && blockY[nb] < d->vi->height)
-                            blockWeightMask[nb] = maskp[blockX[nb] + blockY[nb] * mask_pitch];
+                            blockWeightMask[nb] = MaskWeight(maskp, mask_pitch, blockX[nb], blockY[nb], d->maskFormat);
                         else
                             blockWeightMask[nb] = 1.0f;
                         blockWeight[nb] = blockWeightMask[nb];
@@ -388,9 +402,12 @@ static void VS_CC depanAnalyseCreate(const VSMap *in, VSMap *out, [[maybe_unused
             if (!vsh::isConstantVideoFormat(maskvi) ||
                 maskvi->width != d->vi->width ||
                 maskvi->height != d->vi->height ||
-                maskvi->format.bitsPerSample > 8) {
-                throw std::runtime_error("mask must have constant format, the same dimensions as clip, and no more than 8 bits per sample");
+                (maskvi->format.sampleType == stInteger && maskvi->format.bitsPerSample > 16) ||
+                (maskvi->format.sampleType == stFloat && maskvi->format.bitsPerSample != 32)) {
+                throw std::runtime_error("mask must have constant format, the same dimensions as clip, and 8..16 bit integer or 32 bit float samples");
             }
+
+            d->maskFormat = maskvi->format;
         }
 
         vectors.ScaleThSCD(d->thscd1, d->thscd2, vectors.bitsPerSample);

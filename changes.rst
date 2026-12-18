@@ -36,7 +36,7 @@ Changes
     
     * The thscd2 argument was changed from a 0-256 int to a 0-100 range float to be easier to understand since it's a percentage, in order to keep the numbers more pleasing the previous default of 130/256 has been changed to 51
     
-    * Full float support in all filters except Depan*
+    * Full float support in all filters
 
 * Super:
     * Now takes blksize=[h, v], overlap=[h, v] values to properly pad the source frame so the edges also are processed and not generate excessive levels that are unused
@@ -167,5 +167,11 @@ Changes
     
 * DepanAnalyse/DepanEstimate/DepanCompensate/DepanStabilise
     * Fixed edge handling and other minor transform issues
-    
+
     * Minor speedups
+
+    * Float support, DepanAnalyse also accepts 16 bit and float masks
+
+    * Bicubic interpolation (subpixel=2) of frames that are only shifted no longer changes the brightness by up to 0.2% depending on the shift, which was visible at high bit depths
+
+    * DepanCompensate chains the motion of several frames (offsets above 1) in the right order again like the original DePan, the mvtools port reversed it, which misplaced frames by up to a pixel or more when the camera rotates or zooms

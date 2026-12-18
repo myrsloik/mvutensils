@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include <vector>
 
 #include <VSHelper4.h>
 
@@ -47,6 +49,39 @@ static inline transform ClampTransformShift(const transform &tr, int row_size, i
     t.dxc = ClampPlaneShift(t.dxc, lim);
     t.dyc = ClampPlaneShift(t.dyc, lim);
     return t;
+}
+
+
+// Mirrored border pixel with blur: the average of the blurlen pixels of the row starting at column first (columns
+// clamped to the row).
+template <typename PixelType>
+static inline PixelType BlurredMirror(const PixelType *row, int first, int blurlen, int row_size) noexcept {
+    std::conditional_t<std::is_integral_v<PixelType>, int64_t, float> sum = 0;
+    for (int i = first; i < first + blurlen; i++)
+        sum += row[std::clamp(i, 0, row_size - 1)];
+    return static_cast<PixelType>(sum / blurlen);
+}
+
+// The bicubic kernel's plain bilinear fallback next to the edges is computed in double: integer pixels are truncated
+// and clamped, float pixels are stored as they are.
+template <typename PixelType>
+static inline PixelType TruncatedPixel(double v, int pixel_max) noexcept {
+    if constexpr (std::is_integral_v<PixelType>)
+        return static_cast<PixelType>(std::clamp(static_cast<int>(v), 0, pixel_max));
+    else
+        return static_cast<PixelType>(v);
+}
+
+// 4x4 bicubic interpolation around s[0] (columns -1..2, rows -1..2) with the 1D weights cx and cy, each scaled by 2048
+// and summing to exactly 2048. Integer pixels are scaled back by 2^22 after adding roundBias; float pixels divide.
+template <int roundBias, typename PixelType>
+static inline auto Bicubic4x4(const PixelType *s, ptrdiff_t pitch, const int *cx, const int *cy) noexcept {
+    using Acc = std::conditional_t<std::is_integral_v<PixelType>, int64_t, float>;
+    s -= pitch + 1;
+    Acc sum = 0;
+    for (int k = 0; k < 4; k++, s += pitch)
+        sum += cy[k] * static_cast<Acc>(cx[0] * s[0] + cx[1] * s[1] + cx[2] * s[2] + cx[3] * s[3]);
+    return ShiftDivide<22, roundBias>(sum);
 }
 
 
@@ -94,20 +129,14 @@ static void compensate_plane_nearest(uint8_t * MVU_RESTRICT dstp8, const uint8_t
             if (rowleft < 0 && mleft) {
                 if (blurmax > 0) {
                     int blurlen = std::min(blurmax, -rowleft);
-                    int64_t smoothed = 0;
-                    for (int i = -rowleft - blurlen + 1; i <= -rowleft; i++)
-                        smoothed += srcp[w0 + std::clamp(i, 0, row_size - 1)];
-                    dstp[row] = static_cast<PixelType>(smoothed / blurlen);
+                    dstp[row] = BlurredMirror(srcp + w0, -rowleft - blurlen + 1, blurlen, row_size);
                 } else { // no blur
                     dstp[row] = srcp[w0 + std::clamp(-rowleft, 0, row_size - 1)]; // not very precise - may be bicubic?
                 }
             } else if (rowleft >= row_size && mright) {
                 if (blurmax > 0) {
                     int blurlen = std::min(blurmax, rowleft - row_size + 1);
-                    int64_t smoothed = 0;
-                    for (int i = row_size + row_size - rowleft - 2; i < row_size + row_size - rowleft - 2 + blurlen; i++)
-                        smoothed += srcp[w0 + std::clamp(i, 0, row_size - 1)];
-                    dstp[row] = static_cast<PixelType>(smoothed / blurlen);
+                    dstp[row] = BlurredMirror(srcp + w0, row_size + row_size - rowleft - 2, blurlen, row_size);
                 } else { // no blur
                     dstp[row] = srcp[w0 + std::clamp(row_size + row_size - rowleft - 2, 0, row_size - 1)]; // not very precise - may be bicubic?
                 }
@@ -184,20 +213,14 @@ static void compensate_plane_nearest(uint8_t * MVU_RESTRICT dstp8, const uint8_t
                     } else if (rowleft < 0 && mleft) {
                         if (blurmax > 0) {
                             int blurlen = std::min(blurmax, -rowleft);
-                            int64_t smoothed = 0;
-                            for (int i = -rowleft - blurlen + 1; i <= -rowleft; i++)
-                                smoothed += srcp[w0 + std::clamp(i, 0, row_size - 1)];
-                            dstp[row] = static_cast<PixelType>(smoothed / blurlen);
+                            dstp[row] = BlurredMirror(srcp + w0, -rowleft - blurlen + 1, blurlen, row_size);
                         } else { // no blur
                             dstp[row] = srcp[w0 + std::clamp(-rowleft, 0, row_size - 1)]; // not very precise - may be bicubic?
                         }
                     } else if (rowleft >= row_size && mright) {
                         if (blurmax > 0) {
                             int blurlen = std::min(blurmax, rowleft - row_size + 1);
-                            int64_t smoothed = 0;
-                            for (int i = row_size + row_size - rowleft - 2; i < row_size + row_size - rowleft - 2 + blurlen; i++)
-                                smoothed += srcp[w0 + std::clamp(i, 0, row_size - 1)];
-                            dstp[row] = static_cast<PixelType>(smoothed / blurlen);
+                            dstp[row] = BlurredMirror(srcp + w0, row_size + row_size - rowleft - 2, blurlen, row_size);
                         } else { // no blur
                             dstp[row] = srcp[w0 + std::clamp(row_size + row_size - rowleft - 2, 0, row_size - 1)]; // not very precise - may be bicubic?
                         }
@@ -347,15 +370,14 @@ static void compensate_plane_bilinear(uint8_t * MVU_RESTRICT dstp8, const uint8_
                 ptrdiff_t w = w0 + inttr0 + rowgoodstart;
                 for (int row = rowgoodstart; row < rowgoodendpaired; row += 2) { // paired unroll for speed
                     //  x,y point is in square: (rowleft,hlow) to (rowleft+1,hlow+1)
-                    dstp[row] = (intcoef2d[0] * srcp[w] + intcoef2d[1] * srcp[w + 1] + intcoef2d[2] * srcp[w + pitch] + intcoef2d[3] * srcp[w + pitch + 1]) >> 10; // i.e. divide by 32*32
-                    dstp[row + 1] = (intcoef2d[0] * srcp[w + 1] + intcoef2d[1] * srcp[w + 2] + intcoef2d[2] * srcp[w + pitch + 1] + intcoef2d[3] * srcp[w + pitch + 2]) >> 10; // i.e. divide by 32*32
+                    dstp[row] = static_cast<PixelType>(ShiftDivide<10, 0>(intcoef2d[0] * srcp[w] + intcoef2d[1] * srcp[w + 1] + intcoef2d[2] * srcp[w + pitch] + intcoef2d[3] * srcp[w + pitch + 1])); // i.e. divide by 32*32
+                    dstp[row + 1] = static_cast<PixelType>(ShiftDivide<10, 0>(intcoef2d[0] * srcp[w + 1] + intcoef2d[1] * srcp[w + 2] + intcoef2d[2] * srcp[w + pitch + 1] + intcoef2d[3] * srcp[w + pitch + 2])); // i.e. divide by 32*32
                     w += 2;
                 }
                 for (int row = std::max(rowgoodendpaired, rowgoodstart); row < rowgoodend; row++) { // process leftover odd pixel (if any); guarded against empty span
                     w = w0 + inttr0 + row;
-                    dstp[row] = (intcoef2d[0] * srcp[w] + intcoef2d[1] * srcp[w + 1] +
-                                 intcoef2d[2] * srcp[w + pitch] + intcoef2d[3] * srcp[w + pitch + 1]) >>
-                                10; // i.e. divide by 32*32
+                    dstp[row] = static_cast<PixelType>(ShiftDivide<10, 0>(intcoef2d[0] * srcp[w] + intcoef2d[1] * srcp[w + 1] +
+                                 intcoef2d[2] * srcp[w + pitch] + intcoef2d[3] * srcp[w + pitch + 1])); // i.e. divide by 32*32
                 }
                 for (int row = rowbadstart; row < rowbadend; row++) {
                     int rowleft = inttr0 + row;
@@ -363,20 +385,14 @@ static void compensate_plane_bilinear(uint8_t * MVU_RESTRICT dstp8, const uint8_
                     if (rowleft < 0 && mleft) {
                         if (blurmax > 0) {
                             int blurlen = std::min(blurmax, -rowleft);
-                            int64_t smoothed = 0;
-                            for (int i = -rowleft - blurlen + 1; i <= -rowleft; i++)
-                                smoothed += srcp[w0 + std::clamp(i, 0, row_size - 1)];
-                            dstp[row] = static_cast<PixelType>(smoothed / blurlen);
+                            dstp[row] = BlurredMirror(srcp + w0, -rowleft - blurlen + 1, blurlen, row_size);
                         } else { // no blur
                             dstp[row] = srcp[w0 + std::clamp(-rowleft, 0, row_size - 1)]; // not very precise - may be bicubic?
                         }
                     } else if (rowleft >= row_size - 1 && mright) {
                         if (blurmax > 0) {
                             int blurlen = std::min(blurmax, rowleft - row_size + 2);
-                            int64_t smoothed = 0;
-                            for (int i = row_size + row_size - rowleft - 2; i < row_size + row_size - rowleft - 2 + blurlen; i++)
-                                smoothed += srcp[w0 + std::clamp(i, 0, row_size - 1)];
-                            dstp[row] = static_cast<PixelType>(smoothed / blurlen);
+                            dstp[row] = BlurredMirror(srcp + w0, row_size + row_size - rowleft - 2, blurlen, row_size);
                         } else { // no blur
                             dstp[row] = srcp[w0 + std::clamp(row_size + row_size - rowleft - 2, 0, row_size - 1)]; // not very precise - may be bicubic?
                         }
@@ -461,28 +477,21 @@ static void compensate_plane_bilinear(uint8_t * MVU_RESTRICT dstp8, const uint8_
                         int ix2 = ix2work[row];
                         ptrdiff_t w = w0 + rowleft;
 
-                        int pixel = (rowcoef[ix2] * srcp[w] + rowcoef[ix2 + 1] * srcp[w + 1] +
-                                 rowcoef[ix2 + 66] * srcp[w + pitch] + rowcoef[ix2 + 67] * srcp[w + pitch + 1]) >>
-                                10;
+                        auto pixel = ShiftDivide<10, 0>(rowcoef[ix2] * srcp[w] + rowcoef[ix2 + 1] * srcp[w + 1] +
+                                 rowcoef[ix2 + 66] * srcp[w + pitch] + rowcoef[ix2 + 67] * srcp[w + pitch + 1]);
 
-                        dstp[row] = pixel; // maxmin disabled in v1.6
+                        dstp[row] = static_cast<PixelType>(pixel); // maxmin disabled in v1.6
                     } else if (rowleft < 0 && mleft) {
                         if (blurmax > 0) {
                             int blurlen = std::min(blurmax, -rowleft);
-                            int64_t smoothed = 0;
-                            for (int i = -rowleft - blurlen + 1; i <= -rowleft; i++)
-                                smoothed += srcp[w0 + std::clamp(i, 0, row_size - 1)];
-                            dstp[row] = static_cast<PixelType>(smoothed / blurlen);
+                            dstp[row] = BlurredMirror(srcp + w0, -rowleft - blurlen + 1, blurlen, row_size);
                         } else { // no blur
                             dstp[row] = srcp[w0 + std::clamp(-rowleft, 0, row_size - 1)];
                         }
                     } else if (rowleft >= row_size - 1 && mright) {
                         if (blurmax > 0) {
                             int blurlen = std::min(blurmax, rowleft - row_size + 2);
-                            int64_t smoothed = 0;
-                            for (int i = row_size + row_size - rowleft - 2; i < row_size + row_size - rowleft - 2 + blurlen; i++)
-                                smoothed += srcp[w0 + std::clamp(i, 0, row_size - 1)];
-                            dstp[row] = static_cast<PixelType>(smoothed / blurlen);
+                            dstp[row] = BlurredMirror(srcp + w0, row_size + row_size - rowleft - 2, blurlen, row_size);
                         } else { // no blur
                             dstp[row] = srcp[w0 + std::clamp(row_size + row_size - rowleft - 2, 0, row_size - 1)]; // not very precise - may be bicubic?
                         }
@@ -541,11 +550,10 @@ static void compensate_plane_bilinear(uint8_t * MVU_RESTRICT dstp8, const uint8_
                     int iy2 = ((int)(sy * 32)) << 1; // i.e. *2
                     ptrdiff_t w0 = rowleft + hlow * pitch;
 
-                    int pixel = ((intcoef[ix2] * srcp[w0] + intcoef[ix2 + 1] * srcp[w0 + 1]) * intcoef[iy2] +
-                             (intcoef[ix2] * srcp[w0 + pitch] + intcoef[ix2 + 1] * srcp[w0 + pitch + 1]) * intcoef[iy2 + 1]) >>
-                            10;
+                    auto pixel = ShiftDivide<10, 0>((intcoef[ix2] * srcp[w0] + intcoef[ix2 + 1] * srcp[w0 + 1]) * intcoef[iy2] +
+                             (intcoef[ix2] * srcp[w0 + pitch] + intcoef[ix2 + 1] * srcp[w0 + pitch + 1]) * intcoef[iy2 + 1]);
 
-                    dstp[row] = pixel; //maxmin disabled in v1.6
+                    dstp[row] = static_cast<PixelType>(pixel); //maxmin disabled in v1.6
                 } else {
                     if (hlow < 0 && mtop)
                         hlow = -hlow; // mirror borders
@@ -643,20 +651,14 @@ static void compensate_plane_bicubic(uint8_t * MVU_RESTRICT dstp8, const uint8_t
             if (rowleft < 0 && mleft) {
                 if (blurmax > 0) {
                     int blurlen = std::min(blurmax, -rowleft);
-                    int64_t smoothed = 0;
-                    for (int i = -rowleft - blurlen + 1; i <= -rowleft; i++)
-                        smoothed += srcp[w0 + std::clamp(i, 0, row_size - 1)];
-                    dstp[row] = static_cast<PixelType>(smoothed / blurlen);
+                    dstp[row] = BlurredMirror(srcp + w0, -rowleft - blurlen + 1, blurlen, row_size);
                 } else { // no blur
                     dstp[row] = srcp[w0 + std::clamp(-rowleft, 0, row_size - 1)]; // not very precise - may be bicubic?
                 }
             } else if (rowleft >= row_size && mright) {
                 if (blurmax > 0) {
                     int blurlen = std::min(blurmax, rowleft - row_size + 1);
-                    int64_t smoothed = 0;
-                    for (int i = row_size + row_size - rowleft - 2; i < row_size + row_size - rowleft - 2 + blurlen; i++)
-                        smoothed += srcp[w0 + std::clamp(i, 0, row_size - 1)];
-                    dstp[row] = static_cast<PixelType>(smoothed / blurlen);
+                    dstp[row] = BlurredMirror(srcp + w0, row_size + row_size - rowleft - 2, blurlen, row_size);
                 } else { // no blur
                     dstp[row] = srcp[w0 + std::clamp(row_size + row_size - rowleft - 2, 0, row_size - 1)]; // not very precise - may be bicubic?
                 }
@@ -671,23 +673,33 @@ static void compensate_plane_bicubic(uint8_t * MVU_RESTRICT dstp8, const uint8_t
         const int fast_start = std::clamp(1 - inttr0, 0, row_size);
         const int fast_end = std::clamp(row_size - 2 - inttr0, fast_start, row_size);
 
-        int prev_iy4 = -1;
-        int intcoef2d[16];
+        // The filter is applied separably, like in the zoom and rotation paths, so the weights sum to exactly 1 (a table of
+        // the 2D products truncated to 1/2048 doesn't, and makes flat areas up to 0.2% brighter or darker depending on the
+        // shift). The horizontal weights are the same for the whole plane, so each source row is filtered horizontally
+        // once and kept for the four output rows that use it: the rows hlow-1..hlow+2 one output row needs land in
+        // different slots r & 3.
+        const int *cx = intcoef.data() + ix4;
+        using RowSum = std::conditional_t<std::is_integral_v<PixelType>, int, float>;
+        using Acc = std::conditional_t<std::is_integral_v<PixelType>, std::conditional_t<sizeof(PixelType) == 1, int, int64_t>, float>; // 8 bit fits in an int
+        std::vector<RowSum> rowsums(4 * static_cast<size_t>(row_size));
+        int rowsumsRow[4] = { -1, -1, -1, -1 };
+        auto rowsum = [&](int r) {
+            RowSum *sums = rowsums.data() + (r & 3) * static_cast<size_t>(row_size);
+            if (rowsumsRow[r & 3] != r) {
+                const PixelType *s = srcp + r * pitch + inttr0 - 1;
+                for (int row = fast_start; row < fast_end; row++)
+                    sums[row] = cx[0] * s[row] + cx[1] * s[row + 1] + cx[2] * s[row + 2] + cx[3] * s[row + 3];
+                rowsumsRow[r & 3] = r;
+            }
+            return static_cast<const RowSum *>(sums);
+        };
 
         for (int h = 0; h < height; h++) {
 
             float ysrc = tr->dyc + h;
             int hlow = (int)floorf(ysrc);
             int iy4 = 4 * ((int)((ysrc - hlow) * 256));
-
-            if (iy4 != prev_iy4) { // sub-pixel y weight is constant in translation mode; rebuild only on change
-                for (int j = 0; j < 4; j++) {
-                    for (int i = 0; i < 4; i++) {
-                        intcoef2d[j * 4 + i] = ((intcoef[j + iy4] * intcoef[i + ix4])) / 2048; // 16 coeff. for bicubic 2D, scaled by 2048
-                    }
-                }
-                prev_iy4 = iy4;
-            }
+            const int *cy = intcoef.data() + iy4;
 
             if (hlow < 0 && mtop)
                 hlow = -hlow; // mirror borders
@@ -700,16 +712,11 @@ static void compensate_plane_bicubic(uint8_t * MVU_RESTRICT dstp8, const uint8_t
 
                 for (int row = 0; row < fast_start; row++)
                     middle_edge(w0, row);
+                const RowSum *s0 = rowsum(hlow - 1), *s1 = rowsum(hlow), *s2 = rowsum(hlow + 1), *s3 = rowsum(hlow + 2);
                 for (int row = fast_start; row < fast_end; row++) {
-                    ptrdiff_t w = w0 + inttr0 + row;
-
-                    int pixel = (intcoef2d[0] * srcp[w - pitch - 1] + intcoef2d[1] * srcp[w - pitch] + intcoef2d[2] * srcp[w - pitch + 1] + intcoef2d[3] * srcp[w - pitch + 2] +
-                             intcoef2d[4] * srcp[w - 1] + intcoef2d[5] * srcp[w] + intcoef2d[6] * srcp[w + 1] + intcoef2d[7] * srcp[w + 2] +
-                             intcoef2d[8] * srcp[w + pitch - 1] + intcoef2d[9] * srcp[w + pitch] + intcoef2d[10] * srcp[w + pitch + 1] + intcoef2d[11] * srcp[w + pitch + 2] +
-                             intcoef2d[12] * srcp[w + pitch * 2 - 1] + intcoef2d[13] * srcp[w + pitch * 2] + intcoef2d[14] * srcp[w + pitch * 2 + 1] + intcoef2d[15] * srcp[w + pitch * 2 + 2] + 1024) >>
-                            11; // i.e. /2048
-
-                    dstp[row] = std::clamp(pixel, 0, pixel_max);
+                    auto pixel = ShiftDivide<22, 1 << 21>(cy[0] * static_cast<Acc>(s0[row]) + cy[1] * static_cast<Acc>(s1[row]) +
+                                                         cy[2] * static_cast<Acc>(s2[row]) + cy[3] * static_cast<Acc>(s3[row])); // rounded
+                    dstp[row] = static_cast<PixelType>(ClampIntToRange(pixel, pixel_max));
                 }
                 for (int row = fast_end; row < row_size; row++)
                     middle_edge(w0, row);
@@ -721,8 +728,8 @@ static void compensate_plane_bicubic(uint8_t * MVU_RESTRICT dstp8, const uint8_t
                     float sy = tr->dyc - inttr3;
                     if ((rowleft >= 0) && (rowleft < row_size - 1)) { // bug fixed for right edge in v.1.1.1
                         ptrdiff_t w = w0 + rowleft;
-                        dstp[row] = (int)((1.0 - sy) * ((1.0 - sx) * srcp[w] + sx * srcp[w + 1]) +
-                                          sy * ((1.0 - sx) * srcp[w + pitch] + sx * srcp[w + pitch + 1])); // bilinear
+                        dstp[row] = TruncatedPixel<PixelType>((1.0 - sy) * ((1.0 - sx) * srcp[w] + sx * srcp[w + 1]) +
+                                          sy * ((1.0 - sx) * srcp[w + pitch] + sx * srcp[w + pitch + 1]), pixel_max); // bilinear
                     } else if (rowleft == row_size - 1) { // added in v.1.1.1
                         dstp[row] = srcp[rowleft + w0];
                     } else if (rowleft < 0 && mleft) {
@@ -795,41 +802,19 @@ static void compensate_plane_bicubic(uint8_t * MVU_RESTRICT dstp8, const uint8_t
 
                     if ((rowleft >= 1) && (rowleft < row_size - 2)) {
 
-                        int ix4 = ix4work[row];
-                        ptrdiff_t w = w0 + rowleft;
-
-                        int64_t ts[4];
-                        srcp -= pitch; // prev line
-                        ts[0] = (intcoef[ix4] * srcp[w - 1] + intcoef[ix4 + 1] * srcp[w] + intcoef[ix4 + 2] * srcp[w + 1] + intcoef[ix4 + 3] * srcp[w + 2]);
-                        srcp += pitch; // next line
-                        ts[1] = (intcoef[ix4] * srcp[w - 1] + intcoef[ix4 + 1] * srcp[w] + intcoef[ix4 + 2] * srcp[w + 1] + intcoef[ix4 + 3] * srcp[w + 2]);
-                        srcp += pitch; // next line
-                        ts[2] = (intcoef[ix4] * srcp[w - 1] + intcoef[ix4 + 1] * srcp[w] + intcoef[ix4 + 2] * srcp[w + 1] + intcoef[ix4 + 3] * srcp[w + 2]);
-                        srcp += pitch; // next line
-                        ts[3] = (intcoef[ix4] * srcp[w - 1] + intcoef[ix4 + 1] * srcp[w] + intcoef[ix4 + 2] * srcp[w + 1] + intcoef[ix4 + 3] * srcp[w + 2]);
-
-                        srcp -= (pitch << 1); // restore pointer, changed to shift in v 1.1.1
-
-                        int64_t pixel = (intcoef[iy4] * ts[0] + intcoef[iy4 + 1] * ts[1] + intcoef[iy4 + 2] * ts[2] + intcoef[iy4 + 3] * ts[3]) >> 22;
-
-                        dstp[row] = static_cast<PixelType>(std::clamp<int64_t>(pixel, 0, pixel_max));
+                        auto pixel = Bicubic4x4<0>(srcp + w0 + rowleft, pitch, intcoef.data() + ix4work[row], intcoef.data() + iy4);
+                        dstp[row] = static_cast<PixelType>(ClampIntToRange(pixel, pixel_max));
                     } else if (rowleft < 0 && mleft) {
                         if (blurmax > 0) {
                             int blurlen = std::min(blurmax, -rowleft);
-                            int64_t smoothed = 0;
-                            for (int i = -rowleft - blurlen + 1; i <= -rowleft; i++)
-                                smoothed += srcp[w0 + std::clamp(i, 0, row_size - 1)];
-                            dstp[row] = static_cast<PixelType>(smoothed / blurlen);
+                            dstp[row] = BlurredMirror(srcp + w0, -rowleft - blurlen + 1, blurlen, row_size);
                         } else {
                             dstp[row] = srcp[w0 + std::clamp(-rowleft, 0, row_size - 1)]; // not very precise - may be bicubic?
                         }
                     } else if (rowleft >= row_size && mright) {
                         if (blurmax > 0) {
                             int blurlen = std::min(blurmax, rowleft - row_size + 1);
-                            int64_t smoothed = 0;
-                            for (int i = row_size + row_size - rowleft - 2; i < row_size + row_size - rowleft - 2 + blurlen; i++)
-                                smoothed += srcp[w0 + std::clamp(i, 0, row_size - 1)];
-                            dstp[row] = static_cast<PixelType>(smoothed / blurlen);
+                            dstp[row] = BlurredMirror(srcp + w0, row_size + row_size - rowleft - 2, blurlen, row_size);
                         } else { // no blur
                             dstp[row] = srcp[w0 + std::clamp(row_size + row_size - rowleft - 2, 0, row_size - 1)]; // not very precise - may be bicubic?
                         }
@@ -846,9 +831,8 @@ static void compensate_plane_bicubic(uint8_t * MVU_RESTRICT dstp8, const uint8_t
                         float xsrc = tr->dxc + tr->dxx * row;
                         float sx = xsrc - rowleft;
                         ptrdiff_t w = w0 + rowleft;
-                        int pixel = (int)((1.0 - sy) * ((1.0 - sx) * srcp[w] + sx * srcp[w + 1]) +
-                                      sy * ((1.0 - sx) * srcp[w + pitch] + sx * srcp[w + pitch + 1])); // bilinear
-                        dstp[row] = std::clamp(pixel, 0, pixel_max);
+                        dstp[row] = TruncatedPixel<PixelType>((1.0 - sy) * ((1.0 - sx) * srcp[w] + sx * srcp[w + 1]) +
+                                      sy * ((1.0 - sx) * srcp[w + pitch] + sx * srcp[w + pitch + 1]), pixel_max); // bilinear
                     } else if (rowleft == row_size - 1) { // added in v.1.1.1
                         dstp[row] = srcp[rowleft + w0];
                     } else if (rowleft < 0 && mleft) {
@@ -919,26 +903,10 @@ static void compensate_plane_bicubic(uint8_t * MVU_RESTRICT dstp8, const uint8_t
                 if ((rowleft >= 1) && (rowleft < row_size - 2) && (hlow >= 1) && (hlow < height - 2)) {
 
                     int ix4 = 4 * ((int)((xsrc - rowleft) * 256));
-
-                    ptrdiff_t w0 = rowleft + hlow * pitch;
-
-                    int64_t ts[4];
-                    srcp -= pitch; // prev line
-                    ts[0] = (intcoef[ix4] * srcp[w0 - 1] + intcoef[ix4 + 1] * srcp[w0] + intcoef[ix4 + 2] * srcp[w0 + 1] + intcoef[ix4 + 3] * srcp[w0 + 2]);
-                    srcp += pitch; // next line
-                    ts[1] = (intcoef[ix4] * srcp[w0 - 1] + intcoef[ix4 + 1] * srcp[w0] + intcoef[ix4 + 2] * srcp[w0 + 1] + intcoef[ix4 + 3] * srcp[w0 + 2]);
-                    srcp += pitch; // next line
-                    ts[2] = (intcoef[ix4] * srcp[w0 - 1] + intcoef[ix4 + 1] * srcp[w0] + intcoef[ix4 + 2] * srcp[w0 + 1] + intcoef[ix4 + 3] * srcp[w0 + 2]);
-                    srcp += pitch; // next line
-                    ts[3] = (intcoef[ix4] * srcp[w0 - 1] + intcoef[ix4 + 1] * srcp[w0] + intcoef[ix4 + 2] * srcp[w0 + 1] + intcoef[ix4 + 3] * srcp[w0 + 2]);
-
-                    srcp -= (pitch << 1); // restore pointer, changed to shift in v.1.1.1
-
-
                     int iy4 = ((int)((ysrc - hlow) * 256)) << 2; //changed to shift in v.1.1.1
 
-                    int64_t pixel = (intcoef[iy4] * ts[0] + intcoef[iy4 + 1] * ts[1] + intcoef[iy4 + 2] * ts[2] + intcoef[iy4 + 3] * ts[3]) >> 22;
-                    dstp[row] = static_cast<PixelType>(std::clamp<int64_t>(pixel, 0, pixel_max));
+                    auto pixel = Bicubic4x4<0>(srcp + rowleft + hlow * pitch, pitch, intcoef.data() + ix4, intcoef.data() + iy4);
+                    dstp[row] = static_cast<PixelType>(ClampIntToRange(pixel, pixel_max));
                 } else {
                     if (hlow < 0 && mtop)
                         hlow = -hlow; // mirror borders
@@ -960,4 +928,62 @@ static void compensate_plane_bicubic(uint8_t * MVU_RESTRICT dstp8, const uint8_t
             dstp += pitch; // next line
         } //end for h
     } // end if rotation
+}
+
+
+template <typename PixelType>
+static void compensate_plane(int subpixel, uint8_t *dstp, const uint8_t *srcp, ptrdiff_t pitch, int row_size, int height, const transform *tr, int mirror, int border, int *work, int blurmax, int pixel_max) {
+    if (subpixel == 0)
+        compensate_plane_nearest<PixelType>(dstp, srcp, pitch, row_size, height, tr, mirror, border, work, blurmax);
+    else if (subpixel == 1 || row_size < 2 || height < 2) // bicubic's edge handling reads past planes 1 pixel wide or tall; those are all edge anyway
+        compensate_plane_bilinear<PixelType>(dstp, srcp, pitch, row_size, height, tr, mirror, border, work, blurmax);
+    else
+        compensate_plane_bicubic<PixelType>(dstp, srcp, pitch, row_size, height, tr, mirror, border, work, blurmax, pixel_max);
+}
+
+
+//****************************************************************************
+// Moves every plane of src to dst by the luma transform trluma (scaled for subsampled chroma) with the subpixel
+// kernel (0 = nearest, 1 = bilinear, 2 = bicubic). Exposed areas are mirrored as the mirror bits say; the rest is filled
+// with black luma and neutral chroma if fillBorder is set, else left as dst already holds it.
+// work must hold at least 2 * width ints.
+static void compensate_frame(const VSFrame *src, VSFrame *dst, const VSVideoFormat &format, const transform &trluma, int subpixel, int mirror, int blur, bool fillBorder, int *work, const VSAPI *vsapi) {
+    transform trchroma = trluma;
+    int blurchroma = blur;
+    if (format.subSamplingW == 1 && format.subSamplingH == 1) { // 420
+        trchroma.dxc /= 2;
+        trchroma.dyc /= 2;
+
+        blurchroma = blur / 2;
+    } else if (format.subSamplingW == 1 && format.subSamplingH == 0) { // 422
+        trchroma.dxc /= 2;
+        trchroma.dxy /= 2;
+        trchroma.dyx *= 2;
+
+        blurchroma = blur / 2;
+    }
+
+    for (int plane = 0; plane < format.numPlanes; plane++) {
+        const uint8_t *srcp = vsapi->getReadPtr(src, plane);
+        int src_width = vsapi->getFrameWidth(src, plane);
+        int src_height = vsapi->getFrameHeight(src, plane);
+        ptrdiff_t src_pitch = vsapi->getStride(src, plane);
+
+        uint8_t *dstp = vsapi->getWritePtr(dst, plane);
+
+        const transform *tr = plane ? &trchroma : &trluma;
+        int planeblur = plane ? blurchroma : blur;
+
+        // a negative border leaves the exposed area alone; float chroma is centred on 0
+        int border = -1;
+        if (fillBorder)
+            border = (plane == 0 || format.sampleType == stFloat) ? 0 : 1 << (format.bitsPerSample - 1);
+
+        if (format.sampleType == stFloat)
+            compensate_plane<float>(subpixel, dstp, srcp, src_pitch, src_width, src_height, tr, mirror, border, work, planeblur, 0);
+        else if (format.bytesPerSample == 1)
+            compensate_plane<uint8_t>(subpixel, dstp, srcp, src_pitch, src_width, src_height, tr, mirror, border, work, planeblur, (1 << format.bitsPerSample) - 1);
+        else
+            compensate_plane<uint16_t>(subpixel, dstp, srcp, src_pitch, src_width, src_height, tr, mirror, border, work, planeblur, (1 << format.bitsPerSample) - 1);
+    }
 }

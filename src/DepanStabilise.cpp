@@ -45,8 +45,6 @@ struct DepanStabiliseData {
 
     const VSVideoInfo *vi;
 
-    int pixel_max;
-
     int nfields;
 
     std::vector<std::optional<MotionData>> motion;
@@ -523,56 +521,10 @@ static int getDepanProps(std::optional<MotionData> &slot, const VSFrame *frame, 
 }
 
 
+// Moves the current frame by the stabilising transform; borders still not filled from neighbour frames are mirrored
+// and filled.
 static void compensateFrame(const VSFrame *src, VSFrame *dst, DepanStabiliseData *d, int notfilled, const transform *trdif, int *work2width4356, const VSAPI *vsapi) {
-    int border[3] = { -1, -1, -1 };
-    int blur[3] = { d->blur, d->blur, d->blur };
-    transform tr[3];
-
-    if (notfilled) {
-        border[0] = 0;
-        border[1] = border[2] = 1 << (d->vi->format.bitsPerSample - 1);
-    }
-
-    tr[0] = tr[1] = *trdif;
-    if (d->vi->format.subSamplingW == 1 && d->vi->format.subSamplingH == 1) { // 420
-        tr[1].dxc /= 2;
-        tr[1].dyc /= 2;
-
-        blur[1] = blur[2] = blur[0] / 2;
-    } else if (d->vi->format.subSamplingW == 1 && d->vi->format.subSamplingH == 0) { // 422
-        tr[1].dxc /= 2;
-        tr[1].dxy /= 2;
-        tr[1].dyx *= 2;
-
-        blur[1] = blur[2] = blur[0] / 2;
-    }
-    tr[2] = tr[1];
-
-    for (int plane = 0; plane < d->vi->format.numPlanes; plane++) {
-        const uint8_t *srcp = vsapi->getReadPtr(src, plane);
-        int src_width = vsapi->getFrameWidth(src, plane);
-        int src_height = vsapi->getFrameHeight(src, plane);
-        ptrdiff_t src_pitch = vsapi->getStride(src, plane);
-
-        uint8_t *dstp = vsapi->getWritePtr(dst, plane);
-
-        // move src frame plane by vector to partially motion compensated position
-        if (d->vi->format.bytesPerSample == 1) {
-            if (d->subpixel == 0)
-                compensate_plane_nearest<uint8_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror * notfilled, border[plane], work2width4356, blur[plane]);
-            else if (d->subpixel == 1)
-                compensate_plane_bilinear<uint8_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror * notfilled, border[plane], work2width4356, blur[plane]);
-            else
-                compensate_plane_bicubic<uint8_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror * notfilled, border[plane], work2width4356, blur[plane], d->pixel_max);
-        } else {
-            if (d->subpixel == 0)
-                compensate_plane_nearest<uint16_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror * notfilled, border[plane], work2width4356, blur[plane]);
-            else if (d->subpixel == 1)
-                compensate_plane_bilinear<uint16_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror * notfilled, border[plane], work2width4356, blur[plane]);
-            else
-                compensate_plane_bicubic<uint16_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror * notfilled, border[plane], work2width4356, blur[plane], d->pixel_max);
-        }
-    }
+    compensate_frame(src, dst, d->vi->format, *trdif, d->subpixel, d->mirror * notfilled, d->blur, notfilled != 0, work2width4356, vsapi);
 }
 
 
@@ -584,57 +536,28 @@ static void fillBorderPrev(VSFrame *dst, DepanStabiliseData *d, int nbase, int n
     int nprevbest = nprev;
     float dabsmin = 10000;
 
-    transform tr[3];
-    tr[0] = *trdif; // luma transform
+    transform tr = *trdif; // luma transform
+    // The transform moving nprevbest into place. Without a qualifying frame nprevbest stays nprev, the frame tr ends
+    // up accumulated to.
+    std::optional<transform> trbest;
 
     for (int n = ndest - 1; n >= nprev; n--) { // summary inverse transform
         transform trcur;
         motion2transform(d->motion[n + 1]->dx, d->motion[n + 1]->dy, d->motion[n + 1]->rot, d->motion[n + 1]->zoom, d->pixaspect / d->nfields, d->xcenter, d->ycenter, 1, 1.0f, &trcur);
-        sumtransform(&tr[0], &trcur, &tr[0]);
+        sumtransform(&tr, &trcur, &tr);
         float dxt1, dyt1, rott1, zoomt1;
-        transform2motion(&tr[0], 1, d->xcenter, d->ycenter, d->pixaspect / d->nfields, &dxt1, &dyt1, &rott1, &zoomt1);
+        transform2motion(&tr, 1, d->xcenter, d->ycenter, d->pixaspect / d->nfields, &dxt1, &dyt1, &rott1, &zoomt1);
         if ((fabsf(dxt1) + fabsf(dyt1) + ndest - n) < dabsmin) { // most centered and nearest
             dabsmin = fabsf(dxt1) + fabsf(dyt1) + ndest - n;
             nprevbest = n;
+            trbest = tr;
         }
     }
 
     // get original previous source frame
     const VSFrame *src = vsapi->getFrameFilter(nprevbest, d->clip, frameCtx);
 
-    int border[3] = { 0, 1 << (d->vi->format.bitsPerSample - 1), border[1] };
-    int blur[3] = { d->blur, d->blur, d->blur };
-
-    // chroma planes use the same (accumulated) luma transform, scaled below for subsampling
-    tr[1] = tr[0];
-
-    if (d->vi->format.subSamplingW == 1 && d->vi->format.subSamplingH == 1) { // 420
-        tr[1].dxc /= 2;
-        tr[1].dyc /= 2;
-
-        blur[1] = blur[2] = blur[0] / 2;
-    } else if (d->vi->format.subSamplingW == 1 && d->vi->format.subSamplingH == 0) { // 422
-        tr[1].dxc /= 2;
-        tr[1].dxy /= 2;
-        tr[1].dyx *= 2;
-
-        blur[1] = blur[2] = blur[0] / 2;
-    }
-    tr[2] = tr[1];
-
-    for (int plane = 0; plane < d->vi->format.numPlanes; plane++) {
-        const uint8_t *srcp = vsapi->getReadPtr(src, plane);
-        int src_width = vsapi->getFrameWidth(src, plane);
-        int src_height = vsapi->getFrameHeight(src, plane);
-        ptrdiff_t src_pitch = vsapi->getStride(src, plane);
-
-        uint8_t *dstp = vsapi->getWritePtr(dst, plane);
-
-        if (d->vi->format.bytesPerSample == 1)
-            compensate_plane_nearest<uint8_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror, border[plane], work2width4356, blur[plane]);
-        else
-            compensate_plane_nearest<uint16_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror, border[plane], work2width4356, blur[plane]);
-    }
+    compensate_frame(src, dst, d->vi->format, trbest.value_or(tr), 0, d->mirror, d->blur, true, work2width4356, vsapi);
 
     *notfilled = 0; // mark as FILLED
 
@@ -649,8 +572,10 @@ static int fillBorderNext(VSFrame *dst, DepanStabiliseData *d, int ndest, const 
     int nnextbest = nnext;
     float dabsmin = 1000;
 
-    transform tr[3];
-    tr[0] = *trdif; // luma transform for current frame
+    transform tr = *trdif; // luma transform for current frame
+    // The transform moving nnextbest into place. Without a qualifying frame nnextbest stays nnext, the frame tr ends
+    // up accumulated to.
+    std::optional<transform> trbest;
 
     // get motion info about the next frames in interval from dest+1 to nnext (forward order)
     {
@@ -673,15 +598,19 @@ static int fillBorderNext(VSFrame *dst, DepanStabiliseData *d, int ndest, const 
             transform trcur, trinv;
             motion2transform(d->motion[n]->dx, d->motion[n]->dy, d->motion[n]->rot, d->motion[n]->zoom, d->pixaspect / d->nfields, d->xcenter, d->ycenter, 1, 1.0f, &trcur);
             inversetransform(&trcur, &trinv);
-            sumtransform(&trinv, &tr[0], &tr[0]);
+            // tr leads from the output to frame n - 1 and trinv from frame n - 1 to frame n, so trinv applies last
+            // (the other order only works for pure shifts, which commute)
+            sumtransform(&tr, &trinv, &tr);
             float dxt1, dyt1, rott1, zoomt1;
-            transform2motion(&tr[0], 1, d->xcenter, d->ycenter, d->pixaspect / d->nfields, &dxt1, &dyt1, &rott1, &zoomt1);
+            transform2motion(&tr, 1, d->xcenter, d->ycenter, d->pixaspect / d->nfields, &dxt1, &dyt1, &rott1, &zoomt1);
             if ((fabsf(dxt1) + fabsf(dyt1) + n - ndest) < dabsmin) { // most centered and nearest
                 dabsmin = fabsf(dxt1) + fabsf(dyt1) + n - ndest;
                 nnextbest = n;
+                trbest = tr;
             }
         } else { // bad
             nnextbest = n - 1; // limit fill frame to last good
+            trbest = tr;       // accumulated up to n - 1
             break;
         }
     }
@@ -689,45 +618,8 @@ static int fillBorderNext(VSFrame *dst, DepanStabiliseData *d, int ndest, const 
     // get original previous source frame
     const VSFrame *src = vsapi->getFrameFilter(nnextbest, d->clip, frameCtx);
 
-    int border[3] = { -1, -1, -1 };
-    int blur[3] = { d->blur, d->blur, d->blur };
-
-    // chroma planes use the same (accumulated) luma transform, scaled below for subsampling
-    tr[1] = tr[0];
-
-    if (d->vi->format.subSamplingW == 1 && d->vi->format.subSamplingH == 1) { // 420
-        tr[1].dxc /= 2;
-        tr[1].dyc /= 2;
-
-        blur[1] = blur[2] = blur[0] / 2;
-    } else if (d->vi->format.subSamplingW == 1 && d->vi->format.subSamplingH == 0) { // 422
-        tr[1].dxc /= 2;
-        tr[1].dxy /= 2;
-        tr[1].dyx *= 2;
-
-        blur[1] = blur[2] = blur[0] / 2;
-    }
-    tr[2] = tr[1];
-
-    if (*notfilled) {
-        border[0] = 0;
-        border[1] = border[2] = 1 << (d->vi->format.bitsPerSample - 1);
-    }
-
-    for (int plane = 0; plane < d->vi->format.numPlanes; plane++) {
-        const uint8_t *srcp = vsapi->getReadPtr(src, plane);
-        int src_width = vsapi->getFrameWidth(src, plane);
-        int src_height = vsapi->getFrameHeight(src, plane);
-        ptrdiff_t src_pitch = vsapi->getStride(src, plane);
-
-        uint8_t *dstp = vsapi->getWritePtr(dst, plane);
-
-        // move src frame plane by vector to partially motion compensated position
-        if (d->vi->format.bytesPerSample == 1)
-            compensate_plane_nearest<uint8_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror * *notfilled, border[plane], work2width4356, blur[plane]);
-        else
-            compensate_plane_nearest<uint16_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror * *notfilled, border[plane], work2width4356, blur[plane]);
-    }
+    // move src frame by vector to partially motion compensated position
+    compensate_frame(src, dst, d->vi->format, trbest.value_or(tr), 0, d->mirror * *notfilled, d->blur, *notfilled != 0, work2width4356, vsapi);
 
     *notfilled = 0; // mark as filled
 
@@ -1202,12 +1094,12 @@ static void VS_CC depanStabiliseCreate(const VSMap *in, VSMap *out, [[maybe_unus
 
         if (!vsh::isConstantVideoFormat(d->vi) ||
             (d->vi->format.colorFamily != cfYUV && d->vi->format.colorFamily != cfGray) ||
-            d->vi->format.sampleType != stInteger ||
-            d->vi->format.bitsPerSample > 16 ||
+            (d->vi->format.sampleType == stInteger && d->vi->format.bitsPerSample > 16) ||
+            (d->vi->format.sampleType == stFloat && d->vi->format.bitsPerSample != 32) ||
             d->vi->format.subSamplingW > 1 ||
             d->vi->format.subSamplingH > 1 ||
             (d->vi->format.subSamplingW == 0 && d->vi->format.subSamplingH == 1))
-            throw std::runtime_error("clip must have constant format and dimensions, integer sample type, bit depth up to 16, and it must be Gray, 420, 422, or 444, and not RGB");
+            throw std::runtime_error("clip must have constant format and dimensions, 8..16 bit integer or 32 bit float samples, and it must be Gray, 420, 422, or 444, and not RGB");
 
         if (d->vi->fpsNum == 0 || d->vi->fpsDen == 0)
             throw std::runtime_error("clip must have known frame rate");
@@ -1304,8 +1196,6 @@ static void VS_CC depanStabiliseCreate(const VSMap *in, VSMap *out, [[maybe_unus
 
     d->xcenter = d->vi->width / 2.0f; // center of frame
     d->ycenter = d->vi->height / 2.0f;
-
-    d->pixel_max = (1 << d->vi->format.bitsPerSample) - 1;
 
 
     VSFilterGetFrame getframe_functions[2] = {

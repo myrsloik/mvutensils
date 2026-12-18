@@ -34,8 +34,6 @@ struct DepanCompensateData {
     float xcenter;
     float ycenter;
 
-    int pixel_max;
-
     const VSAPI *vsapi;
 
     DepanCompensateData(const VSAPI *vsapi) : vsapi(vsapi) {};
@@ -111,7 +109,13 @@ static const VSFrame *VS_CC depanCompensateGetFrame(int ndest, int activationRea
                 transform tr;
 
                 motion2transform(m.dx, m.dy, m.rot, m.zoom, d->pixaspect / nfields, d->xcenter, d->ycenter, forward, fractoffset, &tr);
-                sumtransform(&trsum, &tr, &trsum);
+                // trsum leads from frame ndest to nsrc. Forward, frame n's motion leads from frame n to n - 1, so the
+                // newest motion (from ndest) applies first; backward, the motion from frame n - 1 to n applies after the
+                // earlier ones. Only pure shifts could be chained in either order.
+                if (forward)
+                    sumtransform(&tr, &trsum, &trsum);
+                else
+                    sumtransform(&trsum, &tr, &trsum);
             }
 
             if (d->fields && d->matchfields) {
@@ -130,49 +134,7 @@ static const VSFrame *VS_CC depanCompensateGetFrame(int ndest, int activationRea
 
             std::vector<int> work2width4356(2 * d->vi->width + 4356);
 
-            int border[3] = { 0, 1 << (d->vi->format.bitsPerSample - 1), border[1] };
-            int blur[3] = { d->blur, d->blur, d->blur };
-            transform tr[3];
-
-            tr[0] = tr[1] = trsum;
-            if (d->vi->format.subSamplingW == 1 && d->vi->format.subSamplingH == 1) { // 420
-                tr[1].dxc /= 2;
-                tr[1].dyc /= 2;
-
-                blur[1] = blur[2] = blur[0] / 2;
-            } else if (d->vi->format.subSamplingW == 1 && d->vi->format.subSamplingH == 0) { // 422
-                tr[1].dxc /= 2;
-                tr[1].dxy /= 2;
-                tr[1].dyx *= 2;
-
-                blur[1] = blur[2] = blur[0] / 2;
-            }
-            tr[2] = tr[1];
-
-            for (int plane = 0; plane < d->vi->format.numPlanes; plane++) {
-                const uint8_t *srcp = vsapi->getReadPtr(src, plane);
-                int src_width = vsapi->getFrameWidth(src, plane);
-                int src_height = vsapi->getFrameHeight(src, plane);
-                ptrdiff_t src_pitch = vsapi->getStride(src, plane);
-
-                uint8_t *dstp = vsapi->getWritePtr(dst, plane);
-
-                if (d->vi->format.bytesPerSample == 1) {
-                    if (d->subpixel == 0)
-                        compensate_plane_nearest<uint8_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror, border[plane], work2width4356.data(), blur[plane]);
-                    else if (d->subpixel == 1)
-                        compensate_plane_bilinear<uint8_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror, border[plane], work2width4356.data(), blur[plane]);
-                    else
-                        compensate_plane_bicubic<uint8_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror, border[plane], work2width4356.data(), blur[plane], d->pixel_max);
-                } else {
-                    if (d->subpixel == 0)
-                        compensate_plane_nearest<uint16_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror, border[plane], work2width4356.data(), blur[plane]);
-                    else if (d->subpixel == 1)
-                        compensate_plane_bilinear<uint16_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror, border[plane], work2width4356.data(), blur[plane]);
-                    else
-                        compensate_plane_bicubic<uint16_t>(dstp, srcp, src_pitch, src_width, src_height, &tr[plane], d->mirror, border[plane], work2width4356.data(), blur[plane], d->pixel_max);
-                }
-            }
+            compensate_frame(src, dst, d->vi->format, trsum, d->subpixel, d->mirror, d->blur, true, work2width4356.data(), vsapi);
 
             vsapi->freeFrame(src);
             src = nullptr;
@@ -257,12 +219,12 @@ static void VS_CC depanCompensateCreate(const VSMap *in, VSMap *out, [[maybe_unu
 
         if (!vsh::isConstantVideoFormat(d->vi) ||
             (d->vi->format.colorFamily != cfYUV && d->vi->format.colorFamily != cfGray) ||
-            d->vi->format.sampleType != stInteger ||
-            d->vi->format.bitsPerSample > 16 ||
+            (d->vi->format.sampleType == stInteger && d->vi->format.bitsPerSample > 16) ||
+            (d->vi->format.sampleType == stFloat && d->vi->format.bitsPerSample != 32) ||
             d->vi->format.subSamplingW > 1 ||
             d->vi->format.subSamplingH > 1 ||
             (d->vi->format.subSamplingW == 0 && d->vi->format.subSamplingH == 1))
-            throw std::runtime_error("clip must have constant format and dimensions, integer sample type, bit depth up to 16, and it must be Gray, 420, 422, or 444, and not RGB");
+            throw std::runtime_error("clip must have constant format and dimensions, 8..16 bit integer or 32 bit float samples, and it must be Gray, 420, 422, or 444, and not RGB");
 
         d->data = vsapi->mapGetNode(in, "data", 0, nullptr);
 
@@ -279,8 +241,6 @@ static void VS_CC depanCompensateCreate(const VSMap *in, VSMap *out, [[maybe_unu
 
         d->xcenter = d->vi->width / 2.0f; // center of frame
         d->ycenter = d->vi->height / 2.0f;
-
-        d->pixel_max = (1 << d->vi->format.bitsPerSample) - 1;
     } catch (const std::exception &e) {
         vsapi->mapSetError(out, ("DepanCompensate: " + std::string(e.what())).c_str());
         return;

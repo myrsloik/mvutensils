@@ -11,7 +11,7 @@ and adds full high-bit-depth and float support.
 * Fix long-standing correctness bugs — most notably the right/bottom border not being processed.
 * Be faster through more cache-friendly algorithms and wider SIMD (SSE2/AVX2/AVX-512 where it helps).
 * Greatly reduce memory usage in `Super`, `Analyse`, `Degrain` and the `Flow*` filters.
-* Full float (32-bit) support in every filter except the `Depan*` family.
+* Full float (32-bit) support in every filter.
 * A smaller, more consistent API: arrays instead of cryptic per-direction arguments, and consistent
   frame-property propagation.
 
@@ -548,9 +548,9 @@ core.mvu.SCDetection(vnode clip, vnode vectors[, int thscd1=400, float thscd2=51
 ## Depan functions
 
 The Depan filters deal with **global** (whole-frame) motion — camera pan, zoom and rotation —
-rather than the per-block local motion the rest of MVUtensils estimates. They are the only filters
-**without** float support, and are otherwise carried over from mvtools largely unchanged, with fixed
-edge handling and minor speedups. Fine-grained parameter meanings also match the mvtools `MDepan*`
+rather than the per-block local motion the rest of MVUtensils estimates. They are carried over from
+mvtools largely unchanged, with fixed edge handling, float support and minor speedups. Fine-grained
+parameter meanings also match the mvtools `MDepan*`
 filters in the [mvtools2 documentation](https://github.com/pinterf/mvtools/blob/mvtools-pfmod/Documentation/mvtools2.html).
 
 They work in two stages:
@@ -584,8 +584,8 @@ core.mvu.DepanEstimate(vnode clip[, float trust=4.0, int winx=0, int winy=0, int
 
 | Parameter | Type | Options (Default) | Description |
 | --- | --- | --- | --- |
-| clip | 8–16 bit integer, GRAY/YUV | | Clip to measure. |
-| trust | float | (4.0) | Trust limit for accepting an estimate; higher is more permissive. |
+| clip | 8–16 bit integer or 32 bit float, GRAY/YUV | | Clip to measure. |
+| trust | float | (4.0) | Trust limit in percent: a frame whose correlation peak stands out from the mean by less than this counts as a scene change, so higher is stricter. The correlation includes the black level, so a limited-range clip reads lower than the same content in float or full range. |
 | winx / winy | int | (0 = auto) | Size of the analysis window; 0 picks a sensible size. |
 | wleft / wtop | int | (-1 = centre) | Top-left corner of the analysis window; -1 centres it. |
 | dxmax / dymax | int | (-1 = auto) | Maximum expected horizontal / vertical motion in pixels. |
@@ -607,9 +607,9 @@ core.mvu.DepanAnalyse(vnode clip, vnode vectors[, vnode mask=None, bint zoom=Tru
 
 | Parameter | Type | Options (Default) | Description |
 | --- | --- | --- | --- |
-| clip | 8–16 bit integer, GRAY/YUV | | Source clip (passed through; carries the data). |
+| clip | 8–16 bit integer or 32 bit float, GRAY/YUV | | Source clip (passed through; carries the data). |
 | vectors | vnode | (required) | MVUtensils vector clip whose block vectors are fitted. |
-| mask | vnode | (None) | Optional mask selecting which regions of the field to trust. |
+| mask | vnode | (None) | Optional mask selecting which regions of the field to trust: each block is weighted by the mask value at its centre (8–16 bit integer or 32 bit float, first plane only; full weight at the maximum value or 1.0). |
 | zoom | bint | (True) | Also estimate global zoom. |
 | rot | bint | (True) | Also estimate global rotation. |
 | pixaspect | float | (1.0) | Pixel aspect ratio. |
@@ -631,13 +631,13 @@ core.mvu.DepanStabilise(vnode clip, vnode data[, float cutoff=1.0, float damping
 
 | Parameter | Type | Options (Default) | Description |
 | --- | --- | --- | --- |
-| clip | 8–16 bit integer, GRAY/YUV | | Clip to stabilise. |
+| clip | 8–16 bit integer or 32 bit float, GRAY/YUV | | Clip to stabilise. |
 | data | vnode | (required) | Global-motion data from `DepanEstimate`/`DepanAnalyse`. |
 | cutoff | float | (1.0) | Cutoff frequency (Hz) of the stabilisation filter; lower = smoother, slower correction. |
 | damping | float | (0.9) | Damping ratio of the filter. |
 | initzoom | float | (1.0) | Constant zoom applied to help hide exposed borders. |
 | addzoom | bint | (False) | Automatically add zoom to hide exposed borders. |
-| prev / next | int | (0) | Number of previous / following frames used in the trajectory fit. |
+| prev / next | int | (0) | Maximum number of previous / following frames to fill exposed borders from; the best-centred and nearest of them is used. |
 | mirror | int | 0–15 (0) | Fill exposed borders by mirroring (bitmask of edges: 1=top, 2=bottom, 4=left, 8=right). |
 | blur | int | (0) | Blur width applied to the mirrored border region. |
 | dxmax / dymax | float | (60.0 / 30.0) | Maximum correction in pixels. |
@@ -662,7 +662,7 @@ core.mvu.DepanCompensate(vnode clip, vnode data[, float offset=0.0, int subpixel
 
 | Parameter | Type | Options (Default) | Description |
 | --- | --- | --- | --- |
-| clip | 8–16 bit integer, GRAY/YUV | | Clip to warp. |
+| clip | 8–16 bit integer or 32 bit float, GRAY/YUV | | Clip to warp. |
 | data | vnode | (required) | Global-motion data from `DepanEstimate`/`DepanAnalyse`. |
 | offset | float | (0.0) | Temporal offset/scale of the motion to apply; 0 = none, fractional values compensate by a fraction of the move. |
 | subpixel | int | 0–2 (2) | Subpixel interpolation: 0=none, 1=bilinear, 2=bicubic. |
